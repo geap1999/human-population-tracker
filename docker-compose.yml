@@ -1,0 +1,277 @@
+# Pipeline 5 (Replacing Pipeline 4 with DuckDB)
+# Architecture (Real-World ETL + ELT)
+services:
+
+  kafka:
+    image: apache/kafka:4.0.2
+    container_name: c5_kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,PLAINTEXT_HOST://:9095,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: "2"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_LOG_RETENTION_HOURS: "24"
+      KAFKA_LOG_RETENTION_BYTES: "104857600"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+      CLUSTER_ID: "4K9g4mTiU-eMCtP--Y97ef"
+    ports:
+      - "9092:9095"
+    volumes:
+      - ./volumes/kafka:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  flink-jobmanager:
+    build:
+      context: .
+      dockerfile: flink.Dockerfile
+    image: c5_flink_pyflink
+    container_name: c5_flink_jm
+    restart: unless-stopped
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1024m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 2
+        web.submit.enable: true
+        execution.checkpointing.interval: 30s
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin123
+      MINIO_BUCKET: population-lake
+    ports:
+      - "8082:8081"
+    volumes:
+      - ./jobs:/opt/flink/jobs
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/overview > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  flink-taskmanager:
+    image: c5_flink_pyflink
+    container_name: c5_flink_tm
+    restart: unless-stopped
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 1024m
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin123
+      MINIO_BUCKET: population-lake
+    volumes:
+      - ./jobs:/opt/flink/jobs
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+
+  spark-master:
+    image: apache/spark:4.0.2-python3
+    container_name: c5_spark_master
+    restart: unless-stopped
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      SPARK_NO_DAEMONIZE: "1"
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8080"
+    ports:
+      - "8084:8080"
+      - "7077:7077"
+    volumes:
+      - ./scripts:/opt/spark/work-dir
+      - ./volumes/spark-jars:/opt/spark/user-jars:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  spark-worker:
+    image: apache/spark:4.0.2-python3
+    container_name: c5_spark_worker
+    restart: unless-stopped
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_NO_DAEMONIZE: "1"
+      SPARK_WORKER_MEMORY: "512m"
+      SPARK_WORKER_CORES: "1"
+    volumes:
+      - ./scripts:/opt/spark/work-dir
+      - ./volumes/spark-jars:/opt/spark/user-jars:ro
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  minio:
+    image: minio/minio:latest
+    container_name: c5_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - ./volumes/minio:/data
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || curl -sf http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  airflow:
+    image: apache/airflow:slim-3.2.1-python3.12
+    container_name: c5_airflow
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW__WEBSERVER__SECRET_KEY}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY}
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:admin"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/passwords.json
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin123
+      FLINK_JOBMANAGER_URL: http://flink-jobmanager:8081
+      SPARK_CONTAINER: c5_spark_master
+      SPARK_MASTER_URL: spark://spark-master:7077
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./scripts:/opt/airflow/scripts
+      - ./jobs:/opt/airflow/jobs
+      - ./dbt:/opt/airflow/dbt
+      - ./volumes/duckdb:/duckdb
+      - ./volumes/airflow/logs:/opt/airflow/logs
+      - ./volumes/airflow/plugins:/opt/airflow/plugins
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8080:8080"
+    user: "${AIRFLOW_UID:-50000}:0"
+    group_add:
+      - "${DOCKER_GID:-988}"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      flink-jobmanager:
+        condition: service_healthy
+      spark-master:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        pip install --quiet --no-cache-dir \
+          kafka-python==2.3.1 \
+          python-dotenv \
+          minio \
+          dbt-duckdb \
+          duckdb \
+          faker \
+          numpy \
+          pandas \
+          pyspark
+        echo '{"admin": "admin"}' > /opt/airflow/passwords.json
+        airflow db migrate
+        exec airflow standalone
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  dashboard:
+    image: python:3.12-slim
+    container_name: c5_dashboard
+    restart: unless-stopped
+    working_dir: /app
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./scripts:/app/scripts
+      - ./.env:/app/.env:ro
+      - ./volumes/duckdb:/duckdb
+    command:
+      - /bin/bash
+      - -c
+      - |
+        pip install --quiet --no-cache-dir streamlit==1.45.1 duckdb pandas plotly python-dotenv           minio
+        exec streamlit run scripts/05_dashboard.py --server.port=8501 --server.address=0.0.0.0           --server.headless=true           --browser.gatherUsageStats=false
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')\" || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  airflow-init:
+    image: alpine:3.19
+    container_name: c5_airflow_init
+    user: "0:0"
+    volumes:
+      - ./volumes/airflow/logs:/opt/airflow/logs
+      - ./volumes/minio:/minio
+      - ./volumes/duckdb:/duckdb
+      - ./dbt:/dbt
+    command:
+      - sh
+      - -c
+      - |
+        chmod -R 777 /opt/airflow/logs /minio /duckdb /dbt
+        echo "airflow-init: permissions fixed."
+
+  duckdb:
+    image: duckdb/duckdb:1.5.2
+    container_name: c3p1_duckdb
+    profiles:
+      - tools
+    volumes:
+      - ./volumes/duckdb:/data
+    working_dir: /data
+    entrypoint: ["/duckdb", "population_tracker.duckdb"]

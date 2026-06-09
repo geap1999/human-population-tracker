@@ -1,0 +1,11 @@
+
+    
+    
+    truncate table "population_tracker"."main"."population_metrics";
+    -- dbt seed --
+    
+          COPY "population_tracker"."main"."population_metrics" FROM './seeds/population_metrics.csv' (FORMAT CSV, HEADER TRUE, DELIMITER ',')
+        
+
+;
+  

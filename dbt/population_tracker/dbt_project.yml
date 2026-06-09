@@ -1,0 +1,18 @@
+name: 'population_tracker'
+version: '1.0.0'
+config-version: 2
+profile: 'population_tracker'
+model-paths: ["models"]
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+models:
+  population_tracker:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
+seeds:
+  population_tracker:
+    +quote_columns: false
