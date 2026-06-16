@@ -212,7 +212,6 @@ services:
           minio \
           dbt-duckdb \
           duckdb \
-          faker \
           numpy \
           pandas \
           pyspark
